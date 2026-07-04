@@ -288,64 +288,120 @@ stress = (
 
 ---
 
-## Phase 5: Add Failure Events [NOT YET]
+## Phase 5: Add Failure Events ✅ COMPLETE
 
-**Objective**: Realistic failure conditions beyond just "battery depleted"
+**Completed**: 2026-06-21
 
-Failure triggers:
-- Battery < 5%
-- Stress score > 0.85
-- Network overload (too many trucks)
-- Communication range failures
-
----
-
-## Phase 6: Scenario Generator [NOT YET]
-
-**Objective**: Generate multiple mine configurations for diverse training data
-
-Scenarios:
-1. Light traffic (10 trucks, 8 towers)
-2. Heavy traffic (30 trucks, 8 towers)
-3. Tower failure event
-4. Battery degradation
-5. Progressive network load
+### What Was Implemented
+- ✅ **Realistic failure triggers**: Towers fail if battery percentage drops below 5% or stress score exceeds `STRESS_FAIL_THRESHOLD` (e.g. 0.85 or scenario-defined value).
+- ✅ **Failure reason tracking**: Records `"BATTERY"` or `"STRESS_OVERLOAD"` in the `failure_reason` column to identify the root cause of tower failure.
+- ✅ **Cascading failures**: Overloaded/failed towers trigger truck reconnections, which shifts load to neighboring active towers, causing their stress score to rise and potentially triggering further failures.
 
 ---
 
-## Phase 7: Add Randomness [NOT YET]
+## Phase 6: Scenario Generator ✅ COMPLETE
 
-**Objective**: Vary parameters instead of deterministic values
+**Completed**: 2026-06-21
 
-Examples:
-- Truck speed: 1.0 ± 0.2 m/s
-- Battery capacity: 150Ah ± 5%
-- Transmission power: small random jitter
-- Truck arrival times: random
-
----
-
-## Phase 8: Enhanced Logging [NOT YET]
-
-**Objective**: Add RUL, scenario ID, and event tracking
-
-New CSV columns:
-- `scenario_id` (which scenario is running)
-- `event_type` (NORMAL | FAILURE | RECOVERY | OVERLOAD)
-- `rul_minutes` (remaining useful life estimate)
-- `failure_imminent_flag` (0 | 1)
+### What Was Implemented
+- ✅ **Automated Scenario Runner** (`scenario_runner.py`):
+  - Runs all 5 defined scenarios (Light Traffic, Heavy Traffic, Tower Failure, Battery Degradation, Progressive Network Load).
+  - Handles configuration overrides dynamically and backs up/restores base `config.json`.
+  - Runs simulator in separate processes and routes CSV logs to scenario-specific subfolders.
+  - Automatically performs post-processing of look-ahead ML labels using actual failure timestamps.
 
 ---
 
-## Phase 9: ML Labels [NOT YET]
+## Phase 7: Add Randomness ✅ COMPLETE
 
-**Objective**: Create training targets for predictive models
+**Completed**: 2026-06-21
 
-Label strategies:
-1. **Failure prediction**: `will_fail_next_10min` (0 | 1)
-2. **Remaining useful life**: `rul_minutes` (numeric)
-3. **Cascading risk**: `cascade_risk_score` (0.0-1.0)
-4. **Network health**: `network_health_pct` (0-100)
+### What Was Implemented
+
+- ✅ **Per-truck speed variation** (`sample_truck_speed()`)
+  - Each truck draws its speed from `Normal(SPEED_TRUCK, TRUCK_SPEED_SIGMA)`
+  - Clamped to `[TRUCK_SPEED_MIN, TRUCK_SPEED_MAX]`
+  - Defaults: σ = 10% of mean, floor = 60%, ceiling = 150%
+
+- ✅ **Per-tower battery capacity variation** (`sample_tower_batt_ah()`)
+  - Each tower draws its Ah from `Normal(BATT_AH, BATT_AH × BATT_AH_SIGMA_PCT)`
+  - Clamped to ±15% of nominal capacity
+  - Tower stores actual capacity in `self.batt_cap_wh`; battery% calculated against it
+
+- ✅ **TX power jitter** (`tx_power_jittered()`)
+  - Applied to every mesh and truck power measurement
+  - `Uniform(1 - TX_POWER_JITTER_PCT, 1 + TX_POWER_JITTER_PCT)` multiplier
+  - Default: ±5% jitter
+
+- ✅ **Staggered truck arrival** (`_delayed_start()`)
+  - Each truck starts navigating after `Uniform(0, TRUCK_ARRIVAL_JITTER_S)` seconds
+  - Simulates realistic shift-start / gate-opening spread
+  - Default: 0–10 seconds delay
+
+- ✅ **Reproducibility** via `RANDOMNESS_SEED` config key
+  - Seeds both `random` and `numpy.random` at startup
+  - Each scenario in `scenario_runner.py` has a unique seed (101–505)
+
+### New CSV Columns
+- `tower_batt_capacity_Wh` — this tower's actual (varied) Wh capacity
+- `truck<i>_speed_m_s` — each truck's individually assigned speed
+
+### New Config Keys
+| Key | Default | Description |
+|-----|---------|-------------|
+| `RANDOMNESS_SEED` | null | Integer seed for reproducibility |
+| `TRUCK_SPEED_SIGMA` | 10% of SPEED_TRUCK | Speed std-dev (m/s) |
+| `TRUCK_SPEED_MIN` | 60% of SPEED_TRUCK | Speed floor (m/s) |
+| `TRUCK_SPEED_MAX` | 150% of SPEED_TRUCK | Speed ceiling (m/s) |
+| `BATT_AH_SIGMA_PCT` | 0.05 | Fractional std-dev of battery capacity |
+| `TX_POWER_JITTER_PCT` | 0.05 | ±% TX power measurement noise |
+| `TRUCK_ARRIVAL_JITTER_S` | 10.0 | Max random start delay per truck |
+
+### Scenario Randomness Profiles
+| Scenario | Seed | Speed σ | Batt σ | TX Jitter | Arrival |
+|----------|------|---------|--------|-----------|---------|
+| 1 Light  | 101  | 0.6 m/s | 3%  | 3%  | 5s |
+| 2 Heavy  | 202  | 1.5 m/s | 5%  | 5%  | 15s |
+| 3 Failure| 303  | 1.2 m/s | 8%  | 10% | 10s |
+| 4 Degrade| 404  | 0.8 m/s | 12% | 4%  | 8s |
+| 5 Load   | 505  | 3.0 m/s | 5%  | 6%  | 20s |
+
+### Status
+✅ Ready for Phase 8 (Enhanced Logging)
+
+## Phase 8: Enhanced Logging ✅ COMPLETE
+
+**Completed**: 2026-06-21
+
+### What Was Implemented
+
+- ✅ **Remaining Useful Life (RUL)** (`rul_minutes`):
+  - Estimated physically: $\text{RUL (min)} = \frac{\text{Energy Remaining above 5\% (Wh)}}{\text{Total Power Draw (W)}} \times 60$
+  - Handled corner cases (e.g. `power_total` close to zero clamped to 9999.0 min)
+  - Properly set to `0.0` when a tower is `"FAILED"`
+- ✅ **Failure Imminent Flag** (`failure_imminent_flag`):
+  - Binary warning indicator (`0` or `1`) set if a tower is currently active/low_battery but stress score $\ge 0.70$ or battery charge $\le 10\%$.
+- ✅ **Network Event Logging** (`event_type`):
+  - Categorical flags: `"NORMAL"`, `"OVERLOAD"` (stress $\ge 0.70$), `"FAILURE"` (initial failure), `"CASCADE_FAILURE"` (subsequent failures after another tower has failed), and `"RECOVERY"` (stress dropped back below overload threshold).
+
+### New CSV Columns
+- `rul_minutes` — Estimated operational lifetime remaining in minutes
+- `failure_imminent_flag` — Warning flag (1 = critical, 0 = stable)
+- `event_type` — Categorical status event
+
+---
+
+## Phase 9: ML Labels ✅ COMPLETE
+
+**Completed**: 2026-06-21
+
+### What Was Implemented
+- ✅ **Look-Ahead Target Labels**:
+  - `will_fail_next_10min` (0 or 1): Populated by post-processing script/logger using exact future failure times.
+  - `remaining_useful_life_min` (float): Actual RUL in minutes based on failure time.
+- ✅ **Real-Time Feature/Target Metrics**:
+  - `cascade_risk_score` (0.0 to 1.0): Heuristic combining neighbor failure ratio, current load ratio, battery utilization, and distance factor, weighted by configuration parameters.
+  - `network_health_pct` (0.0% to 100.0%): Overall network score combining average battery level, active tower ratio, connectivity score, and communication quality.
 
 ---
 

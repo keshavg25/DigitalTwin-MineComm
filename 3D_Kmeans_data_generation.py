@@ -3,6 +3,13 @@ simulation_3d.py  —  3-D Mining Sim with 2-D K-Median Algorithm + CSV Logging
 ================================================================================
 Generates one CSV file per tower:  tower_<id>_log.csv
 Each row = one SIM_STEP tick, columns match the training schema exactly.
+
+Phase 7 additions:
+  - Per-truck speed variation: SPEED_TRUCK ± TRUCK_SPEED_SIGMA
+  - Per-tower battery capacity variation: BATT_AH ± BATT_AH_SIGMA_PCT%
+  - TX power jitter: ±TX_POWER_JITTER_PCT% per measurement
+  - Staggered truck start: random arrival offset up to TRUCK_ARRIVAL_JITTER_S
+  - RANDOMNESS_SEED in config for full reproducibility
 """
 
 import sys, os, json, math, random, heapq, csv
@@ -20,20 +27,25 @@ def resource_path(f):
     return f
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  CONFIG  (settings_3d.json)
-# ══════════════════════════════════════════════════════════════════════
-_cfg_path = resource_path("settings_3d.json")
-try:
-    with open(_cfg_path, "r", encoding="utf-8") as _fh:
-        CFG = json.load(_fh)
-    print(f"[OK]  Loaded {_cfg_path}")
-except FileNotFoundError:
+# Try config.json first (default for runner), fallback to settings_3d.json or setting_3d.json
+_cfg_path = None
+for p in ["config.json", "settings_3d.json", "setting_3d.json"]:
+    full_p = resource_path(p)
+    if os.path.exists(full_p):
+        _cfg_path = full_p
+        break
+
+if _cfg_path:
+    try:
+        with open(_cfg_path, "r", encoding="utf-8") as _fh:
+            CFG = json.load(_fh)
+        print(f"[OK]  Loaded {_cfg_path}")
+    except Exception as _e:
+        CFG = {}
+        print(f"[ERR]  Failed to load {_cfg_path} ({_e}) — using defaults.")
+else:
     CFG = {}
-    print(f"[WARN] {_cfg_path} not found — using built-in defaults.")
-except json.JSONDecodeError as _e:
-    CFG = {}
-    print(f"[ERR]  Bad JSON ({_e}) — using built-in defaults.")
+    print(f"[WARN] No configuration file found — using built-in defaults.")
 
 
 def cfg(key, default):
@@ -66,8 +78,57 @@ _comm_ov            = cfg("COMM_RADIUS_OVERRIDE", None)
 COMM_RADIUS         = float(_comm_ov) if _comm_ov is not None \
                       else D0 * (PMAX / P0) ** (1.0 / PATH_LOSS)
 
-REPOSITION_INTERVAL = float(cfg("REPOSITION_INTERVAL", 60.0))
-KMEDIAN_MAX_ITER    = int(cfg("KMEDIAN_MAX_ITER",      30))
+REPOSITION_INTERVAL   = float(cfg("REPOSITION_INTERVAL",    60.0))
+KMEDIAN_MAX_ITER      = int(cfg("KMEDIAN_MAX_ITER",          30))
+
+# ── Phase 5: Failure event thresholds ─────────────────────────────────
+# A tower whose stress_score stays >= this threshold for one tick also
+# transitions to FAILED (in addition to the battery < 5% rule).
+STRESS_FAIL_THRESHOLD = float(cfg("STRESS_FAIL_THRESHOLD", 0.85))
+
+# ── Phase 7: Randomness parameters ────────────────────────────────────
+# Seed — set to any integer for reproducible runs; None = fully random.
+_RAND_SEED = cfg("RANDOMNESS_SEED", None)
+if _RAND_SEED is not None:
+    random.seed(int(_RAND_SEED))
+    np.random.seed(int(_RAND_SEED))
+    print(f"[SEED]  Randomness seeded with {_RAND_SEED}")
+else:
+    print("[SEED]  No RANDOMNESS_SEED set — using system entropy.")
+
+# Truck speed variation: each truck speed ~ Normal(SPEED_TRUCK, TRUCK_SPEED_SIGMA)
+# Set TRUCK_SPEED_SIGMA = 0 to disable variation.
+TRUCK_SPEED_SIGMA     = float(cfg("TRUCK_SPEED_SIGMA",     SPEED_TRUCK * 0.10))  # ±10% 1-sigma
+TRUCK_SPEED_MIN       = float(cfg("TRUCK_SPEED_MIN",       SPEED_TRUCK * 0.60))  # floor
+TRUCK_SPEED_MAX       = float(cfg("TRUCK_SPEED_MAX",       SPEED_TRUCK * 1.50))  # ceiling
+
+# Battery capacity variation per tower: capacity ~ Normal(BATT_AH, BATT_AH * pct)
+BATT_AH_SIGMA_PCT     = float(cfg("BATT_AH_SIGMA_PCT",     0.05))   # 5% 1-sigma
+
+# TX power measurement jitter: multiply raw tx_power() by Uniform(1-j, 1+j)
+TX_POWER_JITTER_PCT   = float(cfg("TX_POWER_JITTER_PCT",   0.05))   # ±5%
+
+# Truck staggered arrival: each truck may start up to this many seconds late
+TRUCK_ARRIVAL_JITTER_S = float(cfg("TRUCK_ARRIVAL_JITTER_S", 10.0))  # 0 to N seconds
+
+# ── Phase 9: Configurable Heuristic Weights ─────────────────────────────
+# Tower Stress weights (35% Batt, 30% Load, 20% Dist, 15% Neighbor Failure Ratio)
+STRESS_W_BATT         = float(cfg("STRESS_W_BATT",         0.35))
+STRESS_W_LOAD         = float(cfg("STRESS_W_LOAD",         0.30))
+STRESS_W_DIST         = float(cfg("STRESS_W_DIST",         0.20))
+STRESS_W_NEIGH        = float(cfg("STRESS_W_NEIGH",        0.15))
+
+# Cascade Risk weights (40% Neighbor Failure Ratio, 30% Current Load Ratio, 20% Battery Utilization, 10% Distance Factor)
+CASCADE_W_NEIGH       = float(cfg("CASCADE_W_NEIGH",       0.40))
+CASCADE_W_LOAD        = float(cfg("CASCADE_W_LOAD",        0.30))
+CASCADE_W_BATT        = float(cfg("CASCADE_W_BATT",        0.20))
+CASCADE_W_DIST        = float(cfg("CASCADE_W_DIST",        0.10))
+
+# Network Health weights (40% Average Battery Level, 25% Active Tower Ratio, 20% Connectivity Score, 15% Communication Quality)
+HEALTH_W_BATT         = float(cfg("HEALTH_W_BATT",         0.40))
+HEALTH_W_TOWER_RATIO  = float(cfg("HEALTH_W_TOWER_RATIO",  0.25))
+HEALTH_W_CONN         = float(cfg("HEALTH_W_CONN",         0.20))
+HEALTH_W_QUALITY      = float(cfg("HEALTH_W_QUALITY",      0.15))
 
 TOWER_HUB_GOALS     = cfg("TOWER_HUB_GOALS",
                            ["main_hub","e_hub","sw_hub","fw_hub","n_hub","s_hub"])
@@ -75,6 +136,12 @@ TOWER_HUB_GOALS     = cfg("TOWER_HUB_GOALS",
 # ── CSV output directory ───────────────────────────────────────────────
 CSV_DIR = cfg("CSV_OUTPUT_DIR", "tower_logs")
 os.makedirs(CSV_DIR, exist_ok=True)
+
+# ── Phase 6: Scenario ID ──────────────────────────────────────────────────
+# Set by scenario_runner.py via config before launching the simulator.
+# 0 = "interactive / manual" run (default).
+SCENARIO_ID   = int(cfg("SCENARIO_ID",   0))
+SCENARIO_NAME = str(cfg("SCENARIO_NAME", "manual"))
 
 # ── display parameters ────────────────────────────────────────────────
 WIDTH        = int(cfg("WINDOW_WIDTH",   1400))
@@ -196,15 +263,40 @@ def dist_3d(a, b):
     )
 
 def tx_power(d):
+    """Baseline TX power — no jitter.  Use tx_power_jittered() in the main loop."""
     return 0.0 if d == 0 else P0 * (d / D0) ** PATH_LOSS
+
+
+def tx_power_jittered(d):
+    """Phase 7: TX power with ±TX_POWER_JITTER_PCT random measurement noise."""
+    base = tx_power(d)
+    if base == 0.0 or TX_POWER_JITTER_PCT <= 0:
+        return base
+    jitter = random.uniform(1.0 - TX_POWER_JITTER_PCT, 1.0 + TX_POWER_JITTER_PCT)
+    return base * jitter
+
 
 def nearest_node_to(pos):
     diffs = _NODE_XY - np.array([float(pos[0]), float(pos[1])])
     return _NODE_KEYS[int(np.argmin((diffs**2).sum(axis=1)))]
 
+
 def battery_voltage(pct):
     """Interpolate voltage from battery percentage."""
     return BATT_VMIN + (BATT_VMAX - BATT_VMIN) * (pct / 100.0)
+
+
+def sample_truck_speed():
+    """Phase 7: Sample a truck speed from Normal distribution, clamped."""
+    speed = random.gauss(SPEED_TRUCK, TRUCK_SPEED_SIGMA)
+    return max(TRUCK_SPEED_MIN, min(TRUCK_SPEED_MAX, speed))
+
+
+def sample_tower_batt_ah():
+    """Phase 7: Sample per-tower battery Ah capacity with ±BATT_AH_SIGMA_PCT variation."""
+    sigma = BATT_AH * BATT_AH_SIGMA_PCT
+    ah    = random.gauss(BATT_AH, sigma)
+    return max(BATT_AH * 0.85, min(BATT_AH * 1.15, ah))  # clamp ±15%
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -213,11 +305,15 @@ def battery_voltage(pct):
 def build_csv_header(num_trucks):
     """Build exact column list matching the training schema."""
     base = [
+        # Phase 6: Scenario metadata (first two columns for easy filtering)
+        "scenario_id", "scenario_name",
         "timestamp_s", "timestamp_min",
         "tower_id",
         "tower_x_m", "tower_y_m", "tower_z_m",
         "battery_pct", "battery_voltage_V", "tower_status",
         "battery_energy_remaining_Wh", "battery_capacity_Wh",
+        # Phase 7: per-tower actual battery capacity (may differ from BATT_CAP_WH)
+        "tower_batt_capacity_Wh",
         "current_draw_A", "ah_consumed_this_step", "ah_consumed_cumulative",
         "power_move_W", "power_idle_W", "power_mesh_comm_W", "power_truck_comm_W",
         "power_total_W",        "connected_truck_count",        "num_connected_towers", "connected_tower_ids",
@@ -232,6 +328,16 @@ def build_csv_header(num_trucks):
         "truck_tx_power_per_truck_W",
         "reconnection_event",
         "tower_stress_score",
+        "failure_reason",          # Phase 5: "BATTERY" | "STRESS_OVERLOAD" | ""
+        # Phase 8: Enhanced Logging
+        "event_type",
+        "rul_minutes",
+        "failure_imminent_flag",
+        # Phase 9: ML Label Engineering
+        "will_fail_next_10min",
+        "remaining_useful_life_min",
+        "cascade_risk_score",
+        "network_health_pct",
     ]
     for i in range(num_trucks):
         pfx = f"truck{i}"
@@ -240,6 +346,7 @@ def build_csv_header(num_trucks):
             f"{pfx}_x_m", f"{pfx}_y_m", f"{pfx}_z_m",
             f"{pfx}_dist2d_to_tower_m", f"{pfx}_dist3d_to_tower_m",
             f"{pfx}_connected_tower",
+            f"{pfx}_speed_m_s",           # Phase 7: per-truck individual speed
         ]
     return base
 
@@ -249,15 +356,21 @@ def build_csv_header(num_trucks):
 # ══════════════════════════════════════════════════════════════════════
 class TowerCSVLogger:
     def __init__(self, tower_id, num_trucks, output_dir):
-        fname = os.path.join(output_dir, f"tower_{tower_id}_log.csv")
-        self._fh     = open(fname, "w", newline="", encoding="utf-8")
+        self.tower_id = tower_id
+        self.num_trucks = num_trucks
+        self.fname = os.path.join(output_dir, f"tower_{tower_id}_log.csv")
+        self._fh     = open(self.fname, "w", newline="", encoding="utf-8")
         self._writer = csv.DictWriter(self._fh,
                                       fieldnames=build_csv_header(num_trucks))
         self._writer.writeheader()
         self._ah_cumulative = 0.0
-        print(f"[CSV]  Logging tower {tower_id} -> {fname}")
+        print(f"[CSV]  Logging tower {tower_id} -> {self.fname}")
 
     def write_row(self, row: dict):
+        if "will_fail_next_10min" not in row:
+            row["will_fail_next_10min"] = 0
+        if "remaining_useful_life_min" not in row:
+            row["remaining_useful_life_min"] = 9999.0
         self._writer.writerow(row)
 
     def flush(self):
@@ -265,10 +378,61 @@ class TowerCSVLogger:
 
     def close(self):
         self._fh.close()
+        self.post_process_labels()
 
     def add_ah(self, delta_ah):
         self._ah_cumulative += delta_ah
         return self._ah_cumulative
+
+    def post_process_labels(self):
+        if not os.path.exists(self.fname):
+            return
+        try:
+            with open(self.fname, "r", newline="", encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                rows = list(reader)
+                fieldnames = reader.fieldnames
+            if not rows:
+                return
+
+            failure_time = None
+            for r in rows:
+                if r.get("tower_status") == "FAILED":
+                    try:
+                        failure_time = float(r["timestamp_s"])
+                        break
+                    except ValueError:
+                        pass
+
+            for r in rows:
+                try:
+                    t = float(r["timestamp_s"])
+                except ValueError:
+                    continue
+
+                if r.get("tower_status") == "FAILED":
+                    will_fail = 0
+                elif failure_time is not None and failure_time <= t + 600.0:
+                    will_fail = 1
+                else:
+                    will_fail = 0
+
+                if r.get("tower_status") == "FAILED":
+                    rul_actual = 0.0
+                elif failure_time is not None:
+                    rul_actual = (failure_time - t) / 60.0
+                else:
+                    rul_actual = 9999.0
+
+                r["will_fail_next_10min"] = will_fail
+                r["remaining_useful_life_min"] = round(rul_actual, 4)
+
+            with open(self.fname, "w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+        except Exception as e:
+            print(f"[WARN] Post-processing labels failed for {self.fname}: {e}")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -335,20 +499,23 @@ def calculate_tower_stress(tower, towers, connected_trucks):
     else:
         norm_comm_distance = 0.5  # moderate stress if isolated
     
-    # Component 4: Failed neighbor count (towers nearby that failed)
-    # Count FAILED towers within 500m
+    # Component 4: Neighbor Failure Ratio (failed neighbors / total neighbors in range)
+    # Count towers within 500m (excluding self)
+    total_neighbors = sum(1 for tw in towers.values() 
+                           if tw.id != tower.id and 
+                           dist_xy(tower.pos, tw.pos) < 500.0)
     failed_neighbors = sum(1 for tw in towers.values() 
                           if tw.status == "FAILED" and 
                           tw.id != tower.id and
                           dist_xy(tower.pos, tw.pos) < 500.0)
-    norm_failed_neighbors = min(1.0, failed_neighbors / max(NUM_TOWERS // 2, 1))
+    norm_failed_neighbors = failed_neighbors / max(total_neighbors, 1) if total_neighbors > 0 else 0.0
     
     # Combine weighted components
     stress = (
-        0.35 * norm_battery_usage +
-        0.35 * norm_network_load +
-        0.20 * norm_comm_distance +
-        0.10 * norm_failed_neighbors
+        STRESS_W_BATT  * norm_battery_usage +
+        STRESS_W_LOAD  * norm_network_load +
+        STRESS_W_DIST  * norm_comm_distance +
+        STRESS_W_NEIGH * norm_failed_neighbors
     )
     
     return min(1.0, max(0.0, stress))  # Clamp to [0.0, 1.0]
@@ -515,9 +682,18 @@ class Truck:
     def __init__(self, env, idx):
         self.id              = f"T{idx}"
         self.pos             = [0.0, 0.0, 0.0]
-        self.speed           = SPEED_TRUCK
+        # Phase 7: each truck gets its own speed drawn from a normal distribution
+        self.speed           = sample_truck_speed()
         self.connected_tower = None
-        env.process(navigate_truck(env, self))
+        # Phase 7: staggered start — trucks begin navigating at slightly different times
+        _arrival_offset = random.uniform(0, TRUCK_ARRIVAL_JITTER_S)
+        env.process(self._delayed_start(env, idx, _arrival_offset))
+
+    def _delayed_start(self, env, idx, delay_s):
+        """Phase 7: wait a random offset before beginning navigation."""
+        if delay_s > 0:
+            yield env.timeout(delay_s)
+        yield from navigate_truck(env, self)
 
 
 class Tower:
@@ -525,7 +701,10 @@ class Tower:
         self.id           = tid
         self.pos          = [0.0, 0.0, 0.0]
         self.speed        = SPEED_TOWER
-        self.energy       = BATT_CAP_WH
+        # Phase 7: per-tower battery capacity variation
+        _ah               = sample_tower_batt_ah()
+        self.batt_cap_wh  = (BATT_VMAX * _ah) / BATT_SCALE  # actual Wh capacity (Phase 7: varies per tower)
+        self.energy       = self.batt_cap_wh
         self.pct          = 100.0
         self.history      = []
         self.graph_color  = graph_color
@@ -542,6 +721,12 @@ class Tower:
         # ── Phase 4: Stress Score ───────────────────────────
         self.stress_score      = 0.0         # Composite health metric (0.0-1.0)
         self.battery_pct_prev  = 100.0       # Previous battery % for rate calculation
+        # ─────────────────────────────────────────────────────
+        # ── Phase 5: Failure Reason ─────────────────────────
+        self.failure_reason    = ""          # "BATTERY" | "STRESS_OVERLOAD" | ""
+        # ─────────────────────────────────────────────────────
+        # ── Phase 8: Enhanced Logging ───────────────────────
+        self.prev_event_type   = "NORMAL"    # tracks previous step's event type
         # ─────────────────────────────────────────────────────
         env.process(kmedian_navigation(env, self, towers_dict, trucks))
 
@@ -607,7 +792,9 @@ def build_csv_row(now, tw, towers, trucks, power_move, power_idle,
     mesh_z      = [round(t.pos[2], 3) for t in connected_mesh_towers]
     mesh_d2     = [round(dist_xy(tw.pos, t.pos), 3) for t in connected_mesh_towers]
     mesh_d3     = [round(dist_3d(tw.pos, t.pos), 3) for t in connected_mesh_towers]
-    mesh_txpow  = [round(tx_power(dist_xy(tw.pos, t.pos)), 4) for t in connected_mesh_towers]
+    # Phase 7: use jittered TX power for mesh links
+    mesh_txpow  = [round(tx_power_jittered(dist_xy(tw.pos, t.pos)), 4)
+                   for t in connected_mesh_towers]
 
     # ── connected truck details ───────────────────────────────────────
     ctruck_ids  = [t.id for t in connected_trucks_list]
@@ -616,7 +803,9 @@ def build_csv_row(now, tw, towers, trucks, power_move, power_idle,
     ctruck_z    = [round(t.pos[2], 3) for t in connected_trucks_list]
     ctruck_d2   = [round(dist_xy(tw.pos, t.pos), 3) for t in connected_trucks_list]
     ctruck_d3   = [round(dist_3d(tw.pos, t.pos), 3) for t in connected_trucks_list]
-    ctruck_txpow= [round(tx_power(dist_xy(tw.pos, t.pos)), 4) for t in connected_trucks_list]
+    # Phase 7: use jittered TX power for truck links
+    ctruck_txpow= [round(tx_power_jittered(dist_xy(tw.pos, t.pos)), 4)
+                   for t in connected_trucks_list]
 
     row = {
         "timestamp_s":                    round(now, 2),
@@ -630,6 +819,8 @@ def build_csv_row(now, tw, towers, trucks, power_move, power_idle,
         "tower_status":                   tw.status,
         "battery_energy_remaining_Wh":    round(tw.energy, 4),
         "battery_capacity_Wh":            round(BATT_CAP_WH, 4),
+        # Phase 7: this tower's actual (varied) capacity
+        "tower_batt_capacity_Wh":         round(tw.batt_cap_wh, 4),
         "current_draw_A":                 round(current_draw, 4),
         "ah_consumed_this_step":          round(ah_this_step, 6),
         "ah_consumed_cumulative":         round(ah_cumulative, 4),
@@ -669,12 +860,112 @@ def build_csv_row(now, tw, towers, trucks, power_move, power_idle,
         row[f"{pfx}_dist2d_to_tower_m"]   = d2
         row[f"{pfx}_dist3d_to_tower_m"]   = d3
         row[f"{pfx}_connected_tower"]      = t.connected_tower if t.connected_tower is not None else ""
+        # Phase 7: log per-truck actual speed so ML can use it as a feature
+        row[f"{pfx}_speed_m_s"]           = round(t.speed, 4)
 
-    # Phase 3: Reconnection event flag (will be set to 1 if truck reconnected this tick)
+    # Phase 3: Reconnection event — populated by the caller (main loop)
+    # Default 0; the main loop overwrites this to 1 when a reconnection occurs.
     row["reconnection_event"]            = 0
-    
+
     # Phase 4: Tower stress score (composite health metric)
     row["tower_stress_score"]            = round(tw.stress_score, 4)
+
+    # Phase 5: Failure reason
+    row["failure_reason"]                = tw.failure_reason
+
+    # Phase 6: Scenario identity (stamped on every row)
+    row["scenario_id"]                   = SCENARIO_ID
+    row["scenario_name"]                 = SCENARIO_NAME
+
+    # Phase 8: Enhanced Logging & RUL Info
+    # 1. RUL calculation
+    if tw.status == "FAILED":
+        rul_min = 0.0
+    else:
+        rem_e = max(0.0, tw.energy - 0.05 * tw.batt_cap_wh)
+        rul_min = (rem_e / max(power_total, 0.001)) * 60.0
+        rul_min = round(min(rul_min, 9999.0), 4)
+
+    # 2. Failure Imminent Flag (1 if stress >= 0.70 or battery <= 10%, and not failed)
+    if tw.status != "FAILED" and (tw.stress_score >= 0.70 or tw.pct <= 10.0):
+        fail_imminent = 1
+    else:
+        fail_imminent = 0
+
+    # 3. Event Type Transitions
+    if tw.status == "FAILED":
+        other_failed = any(otw.status == "FAILED" and oid != tw.id for oid, otw in towers.items())
+        current_event = "CASCADE_FAILURE" if other_failed else "FAILURE"
+    elif tw.stress_score >= 0.70:
+        current_event = "OVERLOAD"
+    elif tw.prev_event_type in ("OVERLOAD", "FAILURE", "CASCADE_FAILURE") and tw.stress_score < 0.70:
+        current_event = "RECOVERY"
+    else:
+        current_event = "NORMAL"
+
+    tw.prev_event_type = current_event
+
+    row["rul_minutes"]                   = rul_min
+    row["failure_imminent_flag"]         = fail_imminent
+    row["event_type"]                    = current_event
+
+    # Phase 9: ML Label Engineering
+    # 1. Cascade Risk calculation
+    neigh_total = sum(1 for otw in towers.values() if otw.id != tw.id and dist_xy(tw.pos, otw.pos) < 500.0)
+    neigh_failed = sum(1 for otw in towers.values() if otw.status == "FAILED" and otw.id != tw.id and dist_xy(tw.pos, otw.pos) < 500.0)
+    neighbor_failure_ratio = neigh_failed / max(neigh_total, 1) if neigh_total > 0 else 0.0
+    
+    current_load_ratio = len(connected_trucks_list) / max(len(trucks), 1)
+    battery_utilization = 1.0 - (tw.pct / 100.0)
+    
+    active_neighbors = [otw for otw in towers.values() if otw.id != tw.id and otw.status != "FAILED" and dist_xy(tw.pos, otw.pos) <= COMM_RADIUS]
+    avg_dist = sum(dist_xy(tw.pos, otw.pos) for otw in active_neighbors) / len(active_neighbors) if active_neighbors else 0.0
+    distance_factor = min(1.0, avg_dist / COMM_RADIUS) if active_neighbors else 0.0
+
+    if tw.status == "FAILED":
+        cascade_risk = 0.0
+    else:
+        cascade_risk = (
+            CASCADE_W_NEIGH * neighbor_failure_ratio +
+            CASCADE_W_LOAD  * current_load_ratio +
+            CASCADE_W_BATT  * battery_utilization +
+            CASCADE_W_DIST  * distance_factor
+        )
+        cascade_risk = round(min(1.0, max(0.0, cascade_risk)), 4)
+
+    # 2. Network Health calculation
+    avg_battery = sum(otw.pct for otw in towers.values()) / len(towers)
+    active_ratio = sum(1 for otw in towers.values() if otw.status != "FAILED") / len(towers)
+    active_ratio_pct = active_ratio * 100.0
+    
+    connected_trucks_count = sum(1 for t in trucks if t.connected_tower is not None)
+    connectivity_score = (connected_trucks_count / len(trucks)) * 100.0
+    
+    connected_trucks_list_all = [t for t in trucks if t.connected_tower is not None]
+    if connected_trucks_list_all:
+        total_quality = 0.0
+        for t in connected_trucks_list_all:
+            tw_of_truck = towers.get(t.connected_tower)
+            if tw_of_truck:
+                d = dist_xy(t.pos, tw_of_truck.pos)
+                d = min(d, COMM_RADIUS)
+                total_quality += (1.0 - (d / COMM_RADIUS))
+        comm_quality = (total_quality / len(connected_trucks_list_all)) * 100.0
+    else:
+        comm_quality = 0.0
+
+    network_health = (
+        HEALTH_W_BATT        * avg_battery +
+        HEALTH_W_TOWER_RATIO * active_ratio_pct +
+        HEALTH_W_CONN        * connectivity_score +
+        HEALTH_W_QUALITY     * comm_quality
+    )
+    network_health = round(min(100.0, max(0.0, network_health)), 2)
+
+    row["cascade_risk_score"]            = cascade_risk
+    row["network_health_pct"]            = network_health
+    row["will_fail_next_10min"]          = 0
+    row["remaining_useful_life_min"]     = 9999.0
 
     return row
 
@@ -853,7 +1144,9 @@ def run_simulation():
                 t.connected_tower = best_tid if best_d <= COMM_RADIUS else None
 
             # ── Phase 3: Load Redistribution ──────────────────────────
-            # If a tower failed, its trucks reconnect to nearest ACTIVE tower
+            # If a tower failed, its trucks reconnect to nearest ACTIVE tower.
+            # Track which trucks actually switched so reconnection_event = 1.
+            reconnected_trucks = set()   # truck IDs that switched this tick
             for truck in trucks:
                 if truck.connected_tower is not None:
                     current_tower = towers.get(truck.connected_tower)
@@ -862,6 +1155,7 @@ def run_simulation():
                         new_tower_id = find_nearest_active_tower(truck.pos, towers)
                         if new_tower_id is not None:
                             truck.connected_tower = new_tower_id
+                            reconnected_trucks.add(truck.id)  # flag for CSV
             # ──────────────────────────────────────────────────────────
 
             # ── battery & power + CSV logging ─────────────────────────
@@ -869,15 +1163,30 @@ def run_simulation():
                 if tw.pct <= 0:
                     continue
 
-                # ── Phase 2: Update tower status based on battery ────
-                if tw.pct > 20:
-                    tw.status = "ACTIVE"
-                elif tw.pct > 5:
-                    tw.status = "LOW_BATTERY"
-                else:
-                    tw.status = "FAILED"
-                    if tw.failure_time is None:
-                        tw.failure_time = now
+                # ── Phase 2+5: Update tower status ──────────────────
+                # Phase 2 rules: battery thresholds
+                # Phase 5 rule:  stress_score >= STRESS_FAIL_THRESHOLD
+                #                also triggers FAILED (stress overload)
+                if tw.status != "FAILED":   # only change non-failed towers
+                    if tw.pct > 20 and tw.stress_score < STRESS_FAIL_THRESHOLD:
+                        tw.status = "ACTIVE"
+                    elif tw.pct > 5 and tw.stress_score < STRESS_FAIL_THRESHOLD:
+                        tw.status = "LOW_BATTERY"
+                    elif tw.pct <= 5:
+                        # Battery depletion failure
+                        tw.status = "FAILED"
+                        if tw.failure_time is None:
+                            tw.failure_time = now
+                            tw.failure_reason = "BATTERY"
+                            print(f"[FAIL] t={now:.0f}s  Tower {tid}  -> BATTERY depletion")
+                    else:
+                        # stress_score >= STRESS_FAIL_THRESHOLD
+                        tw.status = "FAILED"
+                        if tw.failure_time is None:
+                            tw.failure_time = now
+                            tw.failure_reason = "STRESS_OVERLOAD"
+                            print(f"[FAIL] t={now:.0f}s  Tower {tid}  -> STRESS_OVERLOAD "
+                                  f"(stress={tw.stress_score:.3f})")
                 # ────────────────────────────────────────────────────
 
                 # ── Phase 4: Calculate stress score ─────────────────
@@ -899,19 +1208,20 @@ def run_simulation():
                 tw.current_load = len(conn_trucks)
                 # ────────────────────────────────────────────────────
 
-                mesh_p   = sum(tx_power(dist_xy(tw.pos, otw.pos))
+                # Phase 7: use jittered TX power for energy accounting
+                mesh_p   = sum(tx_power_jittered(dist_xy(tw.pos, otw.pos))
                                for otw in mesh_towers)
-                truck_p  = sum(tx_power(dist_xy(tw.pos, t.pos))
+                truck_p  = sum(tx_power_jittered(dist_xy(tw.pos, t.pos))
                                for t in conn_trucks)
                 motion_p = MOVE_POWER if tw.is_moving else 0.0
                 total_p  = IDLE_POWER + motion_p + mesh_p + truck_p
 
-                # Energy delta
+                # Energy delta — Phase 7: normalised against this tower's own capacity
                 energy_delta_wh = total_p * (SIM_STEP / 3600.0) * TIME_MULTIPLIER
                 tw.energy -= energy_delta_wh
-                tw.pct     = max(0.0, (tw.energy / BATT_CAP_WH) * 100.0)
+                tw.pct     = max(0.0, (tw.energy / tw.batt_cap_wh) * 100.0)
                 tw.history.append(tw.pct)
-                
+
                 # Update battery_pct_prev for next stress score calculation
                 tw.battery_pct_prev = tw.pct
 
@@ -933,6 +1243,11 @@ def run_simulation():
                     connected_mesh_towers = mesh_towers,
                     connected_trucks_list = conn_trucks,
                 )
+                # ── Phase 3 fix: flag reconnection_event = 1 if any
+                #    truck connected to THIS tower reconnected this tick
+                if any(t.connected_tower == tid and t.id in reconnected_trucks
+                       for t in trucks):
+                    row["reconnection_event"] = 1
                 loggers[tid].write_row(row)
 
             # Periodic flush so data isn't lost if window is closed
